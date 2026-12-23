@@ -309,6 +309,7 @@ window.VolLib = { calcularIV, ivBS, ivBinomial, bsPrice, binomialAmerican, calcT
     <label>Período <select id="stDias"><option value="1">Última rueda</option><option value="5" selected>5 días</option><option value="30">30 días</option></select></label>
     <span id="stInfo" style="font-family:'IBM Plex Mono',monospace;font-size:12px;color:var(--text2)">—</span>
   </div>
+  <div id="stDia" style="margin-bottom:10px;font-size:12px;color:var(--text2);overflow-x:auto"></div>
   <div id="stReco" style="border:1px solid var(--border2);border-left-width:4px;border-radius:6px;padding:10px 12px;margin-bottom:10px;font-size:13px;line-height:1.5;color:var(--text2)">Calculando contexto de volatilidad…</div>
   <div id="stPlazo" style="margin-bottom:10px;font-size:12px;color:var(--text2);overflow-x:auto"></div>
   <div id="stGuia" style="margin-bottom:10px;font-size:13px;color:var(--text2);overflow-x:auto"></div>
@@ -1239,7 +1240,29 @@ function drawVol(){
   if(vt && vt.n) charts.lines.push(charts.iv.createPriceLine({price:vt.p50, color:'#a855f7', lineStyle:0, lineWidth:1, title:'típica '+vt.dias+'d'}));
 }
 
+// Minimo, promedio y maximo del cono (precio medio) en las ultimas 5 ruedas
+function resumenDias(){
+  const dias = new Map();
+  for(const [ts,cb,ca,pb,pa,spot] of rows){
+    const bid = cb+pb, ask = ca+pa, mid = (bid+ask)/2;
+    if((ask-bid)/mid > 0.10) continue;
+    const d = new Date((ts-10800)*1000).toISOString().slice(0,10);
+    if(!dias.has(d)) dias.set(d, {m:[], s:[], desde:new Date((ts-10800)*1000).toISOString().slice(11,16)});
+    dias.get(d).m.push(mid); dias.get(d).s.push(spot);
+  }
+  const hoy = new Date(Date.now()-10800000).toISOString().slice(0,10);
+  const n = x => x.toFixed(0);
+  const filas = [...dias].slice(-5).reverse().map(([d,v]) => {
+    const prom = v.m.reduce((a,b)=>a+b,0)/v.m.length;
+    const nombre = (d === hoy ? 'Hoy' : d.slice(8,10)+'/'+d.slice(5,7)) + (v.desde > '11:05' ? ` (desde ${v.desde})` : '');
+    return `<tr><td style="text-align:left;padding-right:12px">${nombre}</td><td>${n(Math.min(...v.m))}</td><td><b>${n(prom)}</b></td><td>${n(Math.max(...v.m))}</td><td>${n(v.m[v.m.length-1])}</td><td>${n(Math.min(...v.s))}–${n(Math.max(...v.s))}</td></tr>`;
+  });
+  $('stDia').innerHTML = filas.length ? `<table style="border-collapse:collapse;text-align:right"><tr style="color:var(--text3)"><th style="text-align:left;padding-right:12px">Cono ${$('stBase').value}</th>`
+    + ['Mínimo','Promedio','Máximo','Último','GGAL'].map(t => `<th style="padding:0 8px;text-align:right">${t}</th>`).join('') + '</tr>' + filas.join('') + '</table>' : '';
+}
+
 function draw(fit){
+  resumenDias();
   const K = +$('stBase').value, exp = Date.parse($('stVto').value+'T20:00:00Z')/1000;
   const dias = [...new Set(rows.map(r => new Date((r[0]-10800)*1000).toISOString().slice(0,10)))];
   const desde = dias.slice(-(+$('stDias').value))[0];
