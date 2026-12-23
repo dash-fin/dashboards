@@ -310,6 +310,7 @@ window.VolLib = { calcularIV, ivBS, ivBinomial, bsPrice, binomialAmerican, calcT
     <span id="stInfo" style="font-family:'IBM Plex Mono',monospace;font-size:12px;color:var(--text2)">—</span>
   </div>
   <div id="stReco" style="border:1px solid var(--border2);border-left-width:4px;border-radius:6px;padding:10px 12px;margin-bottom:10px;font-size:13px;line-height:1.5;color:var(--text2)">Calculando contexto de volatilidad…</div>
+  <div id="stPlazo" style="margin-bottom:10px;font-size:12px;color:var(--text2);overflow-x:auto"></div>
   <div id="stGuia" style="margin-bottom:10px;font-size:13px;color:var(--text2);overflow-x:auto"></div>
   <div style="font-size:11px;color:var(--text3)">Cono (call + put): medio en línea llena, compra y venta en punteado</div>
   <div id="stChart"></div>
@@ -1109,7 +1110,7 @@ window.vTab = (name, btn) => {
 // ── Cono en vivo: historial de 1 min (cono_hist_1m, solo en el proyecto de respaldo) ──
 (function(){
 const $ = id => document.getElementById(id);
-let rows = [], bases = [], charts = null, key = '', vol = null;
+let rows = [], bases = [], charts = null, key = '', vol = null, vt = null;
 
 async function rpc(fn, body){
   const r = await fetch(`${SB_FALLBACK.url}/rest/v1/rpc/${fn}`, {method:'POST',
@@ -1152,7 +1153,7 @@ function init(){
     ask:line(a,'#ef4444',{lineWidth:1,lineStyle:2,lastValueVisible:false}),
     spot:line(b,'#3b82f6'), iv:line(c,'#f59e0b', {autoscaleInfoProvider: orig => {
       const r = orig(); if(!r || !vol) return r;
-      const h = [vol.ult.hv10, vol.ult.hv20, vol.ult.hv40];
+      const h = [vol.ult.hv10, vol.ult.hv20, vol.ult.hv40, ...(vt && vt.n ? [vt.p50] : [])];
       r.priceRange.minValue = Math.min(r.priceRange.minValue, ...h);
       r.priceRange.maxValue = Math.max(r.priceRange.maxValue, ...h);
       return r; }}), lines:[]};
@@ -1167,7 +1168,9 @@ function init(){
 function recomendar(last){
   if(!vol || !last) return;
   const {hv10, hv20, hv40} = vol.ult, iv = last.iv;
-  const pct = Math.round(100 * vol.ivs.filter(x => x < iv).length / vol.ivs.length);
+  const ref = vt && vt.n >= 8 ? vt : null;   // misma cantidad de dias al vencimiento
+  const menor = arr => Math.round(100 * arr.filter(x => x < iv).length / arr.length);
+  const pct = menor(ref ? ref.ivs : vol.ivs);
   let tit, txt, col;
   if(iv <= hv20 - 5 && pct <= 35){ tit='Volatilidad BARATA: favorece comprar el cono'; col='#22c55e';
     txt='La acción se viene moviendo bastante más de lo que se paga y la VI está baja contra su historia. Vender acá es regalar prima.'; }
@@ -1185,7 +1188,8 @@ function recomendar(last){
   $('stReco').style.borderLeftColor = col;
   $('stReco').innerHTML = `<b style="color:${col}">${tit}</b><br>${txt}${dir}<br>`
     + `<span style="font-family:'IBM Plex Mono',monospace;font-size:11px">VI ${iv.toFixed(1)}% · histórica 10/20/40 ruedas ${hv10.toFixed(0)}/${hv20.toFixed(0)}/${hv40.toFixed(0)}%`
-    + ` · VI mayor que en el ${pct}% de los días desde 2021 · el cono paga un movimiento de ~${(iv/Math.sqrt(252)).toFixed(1)}% diario</span><br>`
+    + (ref ? ` · a ${ref.dias} días del vencimiento la VI típica fue ${ref.p50.toFixed(0)}% y la de hoy supera al ${pct}% de los ${ref.n} vencimientos`
+           : ` · VI mayor que en el ${pct}% de los días desde 2021`) + ` · el cono paga un movimiento de ~${(iv/Math.sqrt(252)).toFixed(1)}% diario</span><br>`
     + `<span style="font-size:11px;color:var(--text3)">Orientativo: no contempla balances, noticias ni costos. Histórica calculada al ${vol.ult.fecha}.</span>`;
 }
 
@@ -1211,6 +1215,19 @@ function guia(last){
     Si lo tuyo es solo dirección, un bull o bear spread suele servir mejor que un cono y limita la pérdida.</div>`;
 }
 
+function drawPlazo(){
+  if(!vt || !vt.n){ $('stPlazo').innerHTML = ''; return; }
+  const con = vt.opex.filter(o => o[2] != null), gano = con.filter(o => o[1] > o[2]).length;
+  const f = x => x == null ? '—' : x.toFixed(0)+'%';
+  $('stPlazo').innerHTML = `<b>A ${vt.dias} días del vencimiento</b>: VI típica ${f(vt.p50)} (la mitad entre ${f(vt.p25)} y ${f(vt.p75)}). `
+    + `En ${con.length} vencimientos, lo que se pagó superó lo que GGAL se movió después en ${gano} (ahí ganó el vendedor de volatilidad).`
+    + `<table style="border-collapse:collapse;margin-top:6px;text-align:right"><tr style="color:var(--text3)"><th style="text-align:left;padding-right:12px">Vencimiento</th>`
+    + con.slice(0,8).map(o => `<th style="padding:0 6px">${o[0].slice(5)}/${o[0].slice(2,4)}</th>`).join('') + '</tr>'
+    + [['VI pagada',1],['Se movió',2]].map(([t,i]) => `<tr><td style="text-align:left;padding-right:12px">${t}</td>`
+        + con.slice(0,8).map(o => `<td style="padding:0 6px;color:${i===2 ? (o[2]>o[1]?'#22c55e':'#ef4444') : 'inherit'}">${f(o[i])}</td>`).join('') + '</tr>').join('')
+    + `</table><div style="font-size:11px;color:var(--text3)">En verde, GGAL se movió más que lo pagado (ganó el comprador); en rojo, ganó el vendedor. Sin contar costos.</div>`;
+}
+
 function drawVol(){
   if(!vol) return;
   const serie = i => vol.serie.filter(r => r[i] != null).map(r => ({time:r[0], value:r[i]}));
@@ -1219,6 +1236,7 @@ function drawVol(){
   charts.lines.forEach(l => charts.iv.removePriceLine(l));
   charts.lines = [['hv10','#38bdf8'],['hv20','#0ea5e9'],['hv40','#0369a1']].map(([k,color]) =>
     charts.iv.createPriceLine({price:vol.ult[k], color, lineStyle:2, lineWidth:1, title:'hist '+k.slice(2)}));
+  if(vt && vt.n) charts.lines.push(charts.iv.createPriceLine({price:vt.p50, color:'#a855f7', lineStyle:0, lineWidth:1, title:'típica '+vt.dias+'d'}));
 }
 
 function draw(fit){
@@ -1253,7 +1271,13 @@ async function load(){
   const antes = charts;
   init();
   if(!vol){ try{ vol = await rpc('cono_vol', {}); }catch(e){ $('stReco').textContent = 'Sin contexto de volatilidad ('+e.message+')'; } }
-  if(charts !== antes || !charts.lines.length) drawVol();
+  const exp = $('stVto').value;
+  let cambio = false;
+  if(!vt || vt.exp !== exp){
+    try{ vt = await rpc('cono_vto', {p_dias: Math.max(1, Math.round((Date.parse(exp+'T20:00:00Z') - Date.now())/864e5))}); vt.exp = exp; cambio = true; }
+    catch(e){ vt = null; }
+  }
+  if(charts !== antes || cambio || !charts.lines.length){ drawVol(); drawPlazo(); }
   const k = $('stVto').value+'|'+$('stBase').value;
   const nuevo = k !== key;
   if(nuevo){ rows = []; key = k; }
