@@ -309,12 +309,16 @@ window.VolLib = { calcularIV, ivBS, ivBinomial, bsPrice, binomialAmerican, calcT
     <label>Período <select id="stDias"><option value="1">Última rueda</option><option value="5" selected>5 días</option><option value="30">30 días</option></select></label>
     <span id="stInfo" style="font-family:'IBM Plex Mono',monospace;font-size:12px;color:var(--text2)">—</span>
   </div>
+  <div id="stReco" style="border:1px solid var(--border2);border-left-width:4px;border-radius:6px;padding:10px 12px;margin-bottom:10px;font-size:13px;line-height:1.5;color:var(--text2)">Calculando contexto de volatilidad…</div>
+  <div id="stGuia" style="margin-bottom:10px;font-size:13px;color:var(--text2);overflow-x:auto"></div>
   <div style="font-size:11px;color:var(--text3)">Cono (call + put): medio en línea llena, compra y venta en punteado</div>
   <div id="stChart"></div>
   <div style="font-size:11px;color:var(--text3);margin-top:8px">GGAL</div>
   <div id="stSpot"></div>
   <div style="font-size:11px;color:var(--text3);margin-top:8px">Volatilidad implícita (%)</div>
   <div id="stIv"></div>
+  <div style="font-size:11px;color:var(--text3);margin-top:8px">Contexto diario: VI del mercado (naranja) contra volatilidad histórica de 20 ruedas (celeste)</div>
+  <div id="stHist"></div>
 </div>
 
 <div class="sub-panel" id="vpanel-monitor">
@@ -1105,7 +1109,7 @@ window.vTab = (name, btn) => {
 // ── Cono en vivo: historial de 1 min (cono_hist_1m, solo en el proyecto de respaldo) ──
 (function(){
 const $ = id => document.getElementById(id);
-let rows = [], bases = [], charts = null, key = '';
+let rows = [], bases = [], charts = null, key = '', vol = null;
 
 async function rpc(fn, body){
   const r = await fetch(`${SB_FALLBACK.url}/rest/v1/rpc/${fn}`, {method:'POST',
@@ -1146,10 +1150,75 @@ function init(){
   charts = {el:$('stChart'), all:[a,b,c],
     mid:line(a,'#8b5cf6'), bid:line(a,'#22c55e',{lineWidth:1,lineStyle:2,lastValueVisible:false}),
     ask:line(a,'#ef4444',{lineWidth:1,lineStyle:2,lastValueVisible:false}),
-    spot:line(b,'#3b82f6'), iv:line(c,'#f59e0b')};
+    spot:line(b,'#3b82f6'), iv:line(c,'#f59e0b', {autoscaleInfoProvider: orig => {
+      const r = orig(); if(!r || !vol) return r;
+      const h = [vol.ult.hv10, vol.ult.hv20, vol.ult.hv40];
+      r.priceRange.minValue = Math.min(r.priceRange.minValue, ...h);
+      r.priceRange.maxValue = Math.max(r.priceRange.maxValue, ...h);
+      return r; }}), lines:[]};
+  $('stHist').style.height='180px';
+  charts.hist = mkChart($('stHist'),180);
+  charts.dIv = line(charts.hist,'#f59e0b'); charts.dHv = line(charts.hist,'#38bdf8');
   charts.all.forEach(src => src.timeScale().subscribeVisibleLogicalRangeChange(r => {
     if(r) charts.all.forEach(o => o!==src && o.timeScale().setVisibleLogicalRange(r));
   }));
+}
+
+function recomendar(last){
+  if(!vol || !last) return;
+  const {hv10, hv20, hv40} = vol.ult, iv = last.iv;
+  const pct = Math.round(100 * vol.ivs.filter(x => x < iv).length / vol.ivs.length);
+  let tit, txt, col;
+  if(iv <= hv20 - 5 && pct <= 35){ tit='Volatilidad BARATA: favorece comprar el cono'; col='#22c55e';
+    txt='La acción se viene moviendo bastante más de lo que se paga y la VI está baja contra su historia. Vender acá es regalar prima.'; }
+  else if(iv >= hv20 + 5 && pct >= 65){ tit='Volatilidad CARA: favorece vender, con alas'; col='#ef4444';
+    txt='Se paga más de lo que la acción se viene moviendo y la VI está alta contra su historia. Comprar alas limita la pérdida ante un salto.'; }
+  else if(iv <= hv20 - 3){ tit='No vender: la acción se mueve más de lo que paga el cono'; col='#f59e0b';
+    txt='Comprar tiene sentido solo si creés que los movimientos van a seguir así. La VI no está en un extremo.'; }
+  else if(iv >= hv20 + 3){ tit='Levemente cara: se puede vender chico y con alas'; col='#f59e0b';
+    txt='Hay algo de margen a favor del vendedor, pero la VI no está en un extremo.'; }
+  else { tit='Sin ventaja clara: esperar'; col='#94a3b8';
+    txt='La VI está cerca de lo que la acción se viene moviendo.'; }
+  const dir = last.delta > 0.15 ? ' Ojo: vendido en esta base además apostás a la BAJA.'
+            : last.delta < -0.15 ? ' Ojo: vendido en esta base además apostás a la SUBA.'
+            : ' Esta base casi no depende de la dirección.';
+  $('stReco').style.borderLeftColor = col;
+  $('stReco').innerHTML = `<b style="color:${col}">${tit}</b><br>${txt}${dir}<br>`
+    + `<span style="font-family:'IBM Plex Mono',monospace;font-size:11px">VI ${iv.toFixed(1)}% · histórica 10/20/40 ruedas ${hv10.toFixed(0)}/${hv20.toFixed(0)}/${hv40.toFixed(0)}%`
+    + ` · VI mayor que en el ${pct}% de los días desde 2021 · el cono paga un movimiento de ~${(iv/Math.sqrt(252)).toFixed(1)}% diario</span><br>`
+    + `<span style="font-size:11px;color:var(--text3)">Orientativo: no contempla balances, noticias ni costos. Histórica calculada al ${vol.ult.fecha}.</span>`;
+}
+
+// Que cono arma cada vision: la base se elige por el delta actual de cada una
+function guia(last){
+  const F = last.F, T = last.T, v = last.iv/100, s = v*Math.sqrt(T);
+  const bs = bases.filter(b => b[0]===$('stVto').value).map(b => ({K:b[1], d:2*cdf(Math.log(F/b[1])/s + s/2)-1}));
+  if(!bs.length) return;
+  const cerca = obj => bs.reduce((a,b) => Math.abs(b.d-obj) < Math.abs(a.d-obj) ? b : a).K;
+  const neutra = cerca(0), abajo = cerca(0.3), arriba = cerca(-0.3);
+  const barata = vol && last.iv <= vol.ult.hv20 - 3, cara = vol && last.iv >= vol.ult.hv20 + 3;
+  const fila = (vision, vender, comprar) => {
+    const m = (t, on) => on ? `<b style="color:var(--green)">${t}</b>` : t;
+    return `<tr><td style="padding:3px 12px 3px 0;text-align:left">${vision}</td><td style="padding:3px 12px;text-align:left">${m(vender, cara)}</td><td style="padding:3px 0;text-align:left">${m(comprar, barata)}</td></tr>`;
+  };
+  $('stGuia').innerHTML = `<table style="border-collapse:collapse;text-align:left">
+    <tr style="font-size:11px;color:var(--text3)"><th style="text-align:left">Si creés que GGAL…</th><th style="padding:0 12px;text-align:left">Vendiendo (cobrás, riesgo sin techo)</th><th style="text-align:left">Comprando (pagás, riesgo = prima)</th></tr>`
+    + fila('baja', 'vender cono '+abajo, 'comprar cono '+arriba)
+    + fila('sube', 'vender cono '+arriba, 'comprar cono '+abajo)
+    + fila('se queda quieto', 'vender cono '+neutra, '—')
+    + fila('se mueve fuerte, sin saber para dónde', '—', 'comprar cono '+neutra)
+    + `</table><div style="font-size:11px;color:var(--text3)">${cara?'En negrita la columna que favorece la volatilidad actual (vender).':barata?'En negrita la columna que favorece la volatilidad actual (comprar).':'La volatilidad actual no favorece ninguna columna.'}
+    Si lo tuyo es solo dirección, un bull o bear spread suele servir mejor que un cono y limita la pérdida.</div>`;
+}
+
+function drawVol(){
+  if(!vol) return;
+  const serie = i => vol.serie.filter(r => r[i] != null).map(r => ({time:r[0], value:r[i]}));
+  charts.dIv.setData(serie(1)); charts.dHv.setData(serie(2));
+  charts.hist.timeScale().fitContent();
+  charts.lines.forEach(l => charts.iv.removePriceLine(l));
+  charts.lines = [['hv10','#38bdf8'],['hv20','#0ea5e9'],['hv40','#0369a1']].map(([k,color]) =>
+    charts.iv.createPriceLine({price:vol.ult[k], color, lineStyle:2, lineWidth:1, title:'hist '+k.slice(2)}));
 }
 
 function draw(fit){
@@ -1166,10 +1235,12 @@ function draw(fit){
     const g = ivDelta(mid, K+(cb+ca)/2-(pb+pa)/2, K, Math.max(exp-ts,3600)/31536000);
     out.mid.push({time,value:mid}); out.bid.push({time,value:bid}); out.ask.push({time,value:ask});
     out.spot.push({time,value:spot}); out.iv.push({time,value:g.iv});
-    last = {time,bid,ask,mid,spot,...g};
+    last = {time,bid,ask,mid,spot,...g, F:K+(cb+ca)/2-(pb+pa)/2, T:Math.max(exp-ts,3600)/31536000};
   }
   Object.entries(out).forEach(([k,v]) => charts[k].setData(v));
   if(fit) charts.all.forEach(c => c.timeScale().fitContent());
+  recomendar(last);
+  if(last) guia(last);
   if(!last){ $('stInfo').textContent = 'Sin datos para esta base'; return; }
   const ult = out.mid.slice(-30).map(p=>p.value), media = ult.reduce((a,b)=>a+b,0)/ult.length;
   const d = new Date(last.time*1000).toISOString();
@@ -1179,7 +1250,10 @@ function draw(fit){
 }
 
 async function load(){
+  const antes = charts;
   init();
+  if(!vol){ try{ vol = await rpc('cono_vol', {}); }catch(e){ $('stReco').textContent = 'Sin contexto de volatilidad ('+e.message+')'; } }
+  if(charts !== antes || !charts.lines.length) drawVol();
   const k = $('stVto').value+'|'+$('stBase').value;
   const nuevo = k !== key;
   if(nuevo){ rows = []; key = k; }
