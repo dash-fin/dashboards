@@ -373,6 +373,17 @@ async function enviarPushTodos(ticker: string, condDesc: string): Promise<void> 
   } catch (_e) {}
 }
 
+function inList(values: string[]): string {
+  return 'in.(' + [...new Set(values)].map(v => encodeURIComponent(`"${v}"`)).join(',') + ')'
+}
+
+// Lun-vie 10:00-18:30 ART cubre la rueda local y la de EEUU
+function enRueda(): boolean {
+  const d = new Date(Date.now() - 3 * 3600_000)
+  const hm = d.getUTCHours() * 60 + d.getUTCMinutes()
+  return d.getUTCDay() >= 1 && d.getUTCDay() <= 5 && hm >= 600 && hm <= 1110
+}
+
 function artTime(): string {
   return new Intl.DateTimeFormat('es-AR', {
     timeZone: 'America/Argentina/Buenos_Aires',
@@ -412,12 +423,15 @@ async function _detectarSpikesFromTable(
       if (!tPrev) continue
 
       const sel = 'select=symbol,underlying,strike,kind,last,bid,ask,volume,operations,price_underlying'
-      const fetchSnap = (t: string) => fetch(
-        `${SB_URL}/rest/v1/${tableName}?${sel}&mercado=eq.${mercado}&ts=eq.${encodeURIComponent(t)}&limit=10000`,
+      const fetchSnap = (t: string, extra: string) => fetch(
+        `${SB_URL}/rest/v1/${tableName}?${sel}&mercado=eq.${mercado}&ts=eq.${encodeURIComponent(t)}${extra}&limit=10000`,
         { headers: svcHeaders }
       ).then(r => r.json())
-      const [hoyRows, prevRows] = await Promise.all([fetchSnap(tHoy), fetchSnap(tPrev)])
-      if (!Array.isArray(hoyRows) || !Array.isArray(prevRows)) continue
+      // dVol <= volume: solo interesan las filas que ya superan el umbral minimo
+      const hoyRows = await fetchSnap(tHoy, `&volume=gte.${Math.min(...thresh_list)}`)
+      if (!Array.isArray(hoyRows) || !hoyRows.length) continue
+      const prevRows = await fetchSnap(tPrev, `&symbol=${inList(hoyRows.map((r: any) => r.symbol))}`)
+      if (!Array.isArray(prevRows)) continue
 
       const prevMap: Record<string, any> = {}
       for (const r of prevRows) prevMap[r.symbol] = r
@@ -566,10 +580,10 @@ serve(async (req) => {
     }
     // FASE C: spikes automaticos de volumen en opciones_flow (independiente de alertas de usuario)
     let spikes = 0
-    try { spikes = await detectarSpikesFlujo() } catch (_e) { /* no romper */ }
+    try { if (enRueda()) spikes = await detectarSpikesFlujo() } catch (_e) { /* no romper */ }
     // FASE D: ordenes grandes paradas en punta (bid_size/ask_size), se ejecuten o no
     let ordenesGrandes = 0
-    try { ordenesGrandes = await detectarOrdenesGrandes() } catch (_e) { /* no romper */ }
+    try { if (enRueda()) ordenesGrandes = await detectarOrdenesGrandes() } catch (_e) { /* no romper */ }
 
     // 1. Cargar todas las alertas activas con sus configs
     const { data: alertas, error: errA } = await sb.from('alertas')
@@ -582,10 +596,11 @@ serve(async (req) => {
 
     // 2. Cargar precios actuales (fetch directo con anon key que funciona)
     const anonHeaders = { 'apikey': SB_SERVICE_KEY, 'Authorization': 'Bearer ' + SB_SERVICE_KEY }
+    const syms = `symbol=${inList((alertas as Alerta[]).map(a => cleanTicker(a.ticker)))}`
     const [arsRaw, usaRaw, optRaw] = await Promise.all([
-      fetch(`${SB_URL}/rest/v1/mercado?select=symbol,last,change,turnover&settlement=eq.24hs&order=turnover.desc.nullslast&limit=2000`, { headers: anonHeaders }).then(r => r.json()),
-      fetch(`${SB_URL}/rest/v1/mercado_usa?select=symbol,last,change_pct&limit=2000`, { headers: anonHeaders }).then(r => r.json()),
-      fetch(`${SB_URL}/rest/v1/opciones_rt?select=symbol,last,bid&order=updated_at.desc&limit=500`, { headers: anonHeaders }).then(r => r.json())
+      fetch(`${SB_URL}/rest/v1/mercado?select=symbol,last,change,turnover&settlement=eq.24hs&${syms}`, { headers: anonHeaders }).then(r => r.json()),
+      fetch(`${SB_URL}/rest/v1/mercado_usa?select=symbol,last,change_pct&${syms}`, { headers: anonHeaders }).then(r => r.json()),
+      fetch(`${SB_URL}/rest/v1/opciones_rt?select=symbol,last,bid&${syms}`, { headers: anonHeaders }).then(r => r.json())
     ])
     const preciosArsArr: Precio[] = Array.isArray(arsRaw) ? arsRaw : []
     const preciosUsaArr: Precio[] = Array.isArray(usaRaw) ? usaRaw : []
