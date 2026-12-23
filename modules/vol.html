@@ -181,6 +181,7 @@ window.VolLib = { calcularIV, ivBS, ivBinomial, bsPrice, binomialAmerican, calcT
     <button class="stab"        id="vstab-surface"  onclick="vTab('surface',this)">Term structure</button>
     <button class="stab"        id="vstab-cono"     onclick="vTab('cono',this)">Cono / IV Rank</button>
     <button class="stab"        id="vstab-monitor"  onclick="vTab('monitor',this)">Cadena</button>
+    <button class="stab"        id="vstab-straddle" onclick="vTab('straddle',this)">Cono en vivo</button>
   </div>
   <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
     <div class="sub-tabs-meta">
@@ -301,6 +302,21 @@ window.VolLib = { calcularIV, ivBS, ivBinomial, bsPrice, binomialAmerican, calcT
 </div>
 
 <!-- ── PANEL: CADENA DE OPCIONES ── -->
+<div class="sub-panel" id="vpanel-straddle">
+  <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
+    <label>Vto <select id="stVto"></select></label>
+    <label>Base <select id="stBase"></select></label>
+    <label>Período <select id="stDias"><option value="1">Última rueda</option><option value="5" selected>5 días</option><option value="30">30 días</option></select></label>
+    <span id="stInfo" style="font-family:'IBM Plex Mono',monospace;font-size:12px;color:var(--text2)">—</span>
+  </div>
+  <div style="font-size:11px;color:var(--text3)">Cono (call + put): medio en línea llena, compra y venta en punteado</div>
+  <div id="stChart"></div>
+  <div style="font-size:11px;color:var(--text3);margin-top:8px">GGAL</div>
+  <div id="stSpot"></div>
+  <div style="font-size:11px;color:var(--text3);margin-top:8px">Volatilidad implícita (%)</div>
+  <div id="stIv"></div>
+</div>
+
 <div class="sub-panel" id="vpanel-monitor">
   <style>
   .chain-wrap{overflow-x:auto}
@@ -1083,5 +1099,127 @@ window.vTab = (name, btn) => {
   }
 };
 
+})();
+</script>
+<script>
+// ── Cono en vivo: historial de 1 min (cono_hist_1m, solo en el proyecto de respaldo) ──
+(function(){
+const $ = id => document.getElementById(id);
+let rows = [], bases = [], charts = null, key = '';
+
+async function rpc(fn, body){
+  const r = await fetch(`${SB_FALLBACK.url}/rest/v1/rpc/${fn}`, {method:'POST',
+    headers:{apikey:SB_FALLBACK.key, Authorization:'Bearer '+SB_FALLBACK.key, 'Content-Type':'application/json'},
+    body:JSON.stringify(body)});
+  if(!r.ok) throw new Error(r.status);
+  return r.json();
+}
+
+const cdf = x => { const t = 1/(1+0.2316419*Math.abs(x));
+  const d = 0.3989423*Math.exp(-x*x/2)*t*(0.3193815+t*(-0.3565638+t*(1.781478+t*(-1.821256+t*1.330274))));
+  return x > 0 ? 1-d : d; };
+
+// Black-76 con el forward de paridad de la misma base: F = K + call - put
+function ivDelta(mid, F, K, T){
+  let lo = 0.05, hi = 2, v = 0.4, d1 = 0;
+  for(let i=0;i<40;i++){
+    v = (lo+hi)/2; const s = v*Math.sqrt(T); d1 = Math.log(F/K)/s + s/2;
+    const px = 2*(F*cdf(d1) - K*cdf(d1-s)) - (F-K);
+    if(px < mid) lo = v; else hi = v;
+  }
+  return {iv:v*100, delta:2*cdf(d1)-1};
+}
+
+function mkChart(el, h){
+  const css = getComputedStyle(document.body);
+  return LightweightCharts.createChart(el, {height:h, autoSize:true,
+    layout:{background:{color:'transparent'}, textColor:css.getPropertyValue('--text2').trim()||'#888'},
+    grid:{vertLines:{color:'rgba(128,128,128,.12)'}, horzLines:{color:'rgba(128,128,128,.12)'}},
+    timeScale:{timeVisible:true, secondsVisible:false}, rightPriceScale:{minimumWidth:70}});
+}
+
+function init(){
+  if(charts && charts.el === $('stChart')) return;
+  $('stChart').style.height='300px'; $('stSpot').style.height='150px'; $('stIv').style.height='150px';
+  const a = mkChart($('stChart'),300), b = mkChart($('stSpot'),150), c = mkChart($('stIv'),150);
+  const line = (ch, color, extra) => ch.addLineSeries({color, lineWidth:2, priceLineVisible:false, ...extra});
+  charts = {el:$('stChart'), all:[a,b,c],
+    mid:line(a,'#8b5cf6'), bid:line(a,'#22c55e',{lineWidth:1,lineStyle:2,lastValueVisible:false}),
+    ask:line(a,'#ef4444',{lineWidth:1,lineStyle:2,lastValueVisible:false}),
+    spot:line(b,'#3b82f6'), iv:line(c,'#f59e0b')};
+  charts.all.forEach(src => src.timeScale().subscribeVisibleLogicalRangeChange(r => {
+    if(r) charts.all.forEach(o => o!==src && o.timeScale().setVisibleLogicalRange(r));
+  }));
+}
+
+function draw(fit){
+  const K = +$('stBase').value, exp = Date.parse($('stVto').value+'T20:00:00Z')/1000;
+  const dias = [...new Set(rows.map(r => new Date((r[0]-10800)*1000).toISOString().slice(0,10)))];
+  const desde = dias.slice(-(+$('stDias').value))[0];
+  const out = {mid:[],bid:[],ask:[],spot:[],iv:[]};
+  let last = null;
+  for(const [ts,cb,ca,pb,pa,spot] of rows){
+    const time = ts - 10800;  // hora argentina
+    if(desde && new Date(time*1000).toISOString().slice(0,10) < desde) continue;
+    const bid = cb+pb, ask = ca+pa, mid = (bid+ask)/2;
+    if((ask-bid)/mid > 0.10) continue;
+    const g = ivDelta(mid, K+(cb+ca)/2-(pb+pa)/2, K, Math.max(exp-ts,3600)/31536000);
+    out.mid.push({time,value:mid}); out.bid.push({time,value:bid}); out.ask.push({time,value:ask});
+    out.spot.push({time,value:spot}); out.iv.push({time,value:g.iv});
+    last = {time,bid,ask,mid,spot,...g};
+  }
+  Object.entries(out).forEach(([k,v]) => charts[k].setData(v));
+  if(fit) charts.all.forEach(c => c.timeScale().fitContent());
+  if(!last){ $('stInfo').textContent = 'Sin datos para esta base'; return; }
+  const ult = out.mid.slice(-30).map(p=>p.value), media = ult.reduce((a,b)=>a+b,0)/ult.length;
+  const d = new Date(last.time*1000).toISOString();
+  $('stInfo').textContent = `${d.slice(8,10)}/${d.slice(5,7)} ${d.slice(11,16)} · compra ${last.bid.toFixed(0)} / venta ${last.ask.toFixed(0)}`
+    + ` · VI ${last.iv.toFixed(1)}% · delta comprado ${last.delta>=0?'+':''}${last.delta.toFixed(2)}`
+    + ` · vs media 30 min ${(last.mid-media>=0?'+':'')}${(last.mid-media).toFixed(1)}`;
+}
+
+async function load(){
+  init();
+  const k = $('stVto').value+'|'+$('stBase').value;
+  const nuevo = k !== key;
+  if(nuevo){ rows = []; key = k; }
+  const desde = rows.length ? new Date((rows[rows.length-1][0]+1)*1000) : new Date(Date.now()-45*864e5);
+  try{
+    const data = await rpc('cono_serie', {p_exp:$('stVto').value, p_strike:+$('stBase').value, p_desde:desde.toISOString()});
+    if(k !== key) return;
+    const tope = rows.length ? rows[rows.length-1][0] : 0;
+    rows = rows.concat(data.filter(r => r[0] > tope));
+    draw(nuevo);
+  }catch(e){ key = ''; $('stInfo').textContent = 'No se pudo leer el historial ('+e.message+')'; }
+}
+
+function fillBases(){
+  const ks = bases.filter(b => b[0]===$('stVto').value).map(b => b[1]);
+  const spot = (typeof vSpot === 'number' && vSpot) || 5700;
+  const def = ks.reduce((a,b) => Math.abs(b-spot) < Math.abs(a-spot) ? b : a, ks[0]);
+  $('stBase').innerHTML = ks.map(x => `<option ${x===def?'selected':''}>${x}</option>`).join('');
+}
+
+async function open(){
+  if(!bases.length){
+    try{ bases = await rpc('cono_bases', {}); }
+    catch(e){ $('stInfo').textContent = 'No se pudo leer el historial ('+e.message+')'; return; }
+    $('stVto').innerHTML = [...new Set(bases.map(b=>b[0]))].map(v=>`<option>${v}</option>`).join('');
+    fillBases();
+    $('stVto').onchange = () => { fillBases(); load(); };
+    $('stBase').onchange = load;
+    $('stDias').onchange = () => { draw(true); };
+  }
+  await load();
+}
+
+const prev = window.vTab;
+window.vTab = (name, btn) => {
+  prev(name, btn);
+  clearInterval(window.moduleTimers.straddle);
+  if(name !== 'straddle') return;
+  open();
+  window.moduleTimers.straddle = setInterval(() => { if(!document.hidden && $('stBase')?.value) load(); }, 60000);
+};
 })();
 </script>
