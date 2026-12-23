@@ -309,6 +309,10 @@ window.VolLib = { calcularIV, ivBS, ivBinomial, bsPrice, binomialAmerican, calcT
     <label>Período <select id="stDias"><option value="1">Última rueda</option><option value="5" selected>5 días</option><option value="30">30 días</option></select></label>
     <span id="stInfo" style="font-family:'IBM Plex Mono',monospace;font-size:12px;color:var(--text2)">—</span>
   </div>
+  <div style="margin-bottom:10px;font-size:12px;color:var(--text2)">
+    <label>Lotes <input id="stLotes" type="number" min="1" value="10" style="width:70px;background:var(--bg3);border:1px solid var(--border2);border-radius:4px;color:var(--text2);padding:2px 6px"></label>
+    <span id="stLibro" style="margin-left:8px">—</span>
+  </div>
   <div id="stDia" style="margin-bottom:10px;font-size:12px;color:var(--text2);overflow-x:auto"></div>
   <div id="stReco" style="border:1px solid var(--border2);border-left-width:4px;border-radius:6px;padding:10px 12px;margin-bottom:10px;font-size:13px;line-height:1.5;color:var(--text2)">Calculando contexto de volatilidad…</div>
   <div id="stPlazo" style="margin-bottom:10px;font-size:12px;color:var(--text2);overflow-x:auto"></div>
@@ -1113,7 +1117,35 @@ window.vTab = (name, btn) => {
 const $ = id => document.getElementById(id);
 let rows = [], bases = [], charts = null, key = '', vol = null, vt = null;
 
+// La VPS publica los conos como archivos; Supabase queda de respaldo
+const VPS = 'https://164-68-96-4.sslip.io/ota-finboard/cono';
+let indice = null, libro = null;
+const cerradas = {};
+async function vps(nombre){
+  const r = await fetch(`${VPS}/${nombre}?t=${Date.now()}`, {signal:AbortSignal.timeout(6000)});
+  if(!r.ok) throw new Error(r.status);
+  return r.json();
+}
+async function desdeVps(fn, b){
+  if(fn === 'cono_bases'){
+    indice = await vps('bases.json');
+    return Object.keys(indice).map(k => { const [e,s] = k.split('_'); return [e, +s]; });
+  }
+  if(fn === 'cono_vol') return vps('vol.json');
+  if(fn === 'cono_vto') return vps(`vto_${$('stVto').value}.json`);
+  const key = `${b.p_exp}_${b.p_strike}`;
+  indice = await vps('bases.json');
+  const dias = indice[key]; if(!dias) throw new Error('sin serie');
+  const desde = Date.parse(b.p_desde)/1000;
+  const partes = await Promise.all(dias.filter(d => Date.parse(d+'T23:59:59-03:00')/1000 >= desde).map(async d => {
+    const viejo = d !== dias[dias.length-1], n = `${key}_${d}.json`;
+    if(viejo && cerradas[n]) return cerradas[n];
+    const rows = await vps(n); if(viejo) cerradas[n] = rows; return rows;
+  }));
+  return partes.flat().filter(r => r[0] >= desde);
+}
 async function rpc(fn, body){
+  try{ return await desdeVps(fn, body); }catch(e){ console.warn('VPS', fn, e.message); }
   const r = await fetch(`${SB_FALLBACK.url}/rest/v1/rpc/${fn}`, {method:'POST',
     headers:{apikey:SB_FALLBACK.key, Authorization:'Bearer '+SB_FALLBACK.key, 'Content-Type':'application/json'},
     body:JSON.stringify(body)});
@@ -1261,6 +1293,26 @@ function resumenDias(){
     + ['Mínimo','Promedio','Máximo','Último','GGAL'].map(t => `<th style="padding:0 8px;text-align:right">${t}</th>`).join('') + '</tr>' + filas.join('') + '</table>' : '';
 }
 
+// Precio promedio del cono para N lotes recorriendo las 5 puntas de cada pata
+function precioLotes(niveles, n, i){
+  let falta = n, total = 0;
+  for(const x of niveles){ const q = Math.min(falta, x[i+1]||0); total += q*(x[i]||0); falta -= q; if(!falta) break; }
+  return falta ? null : total/n;
+}
+function drawLibro(){
+  const n = Math.max(1, +$('stLotes').value || 1);
+  if(!libro){ $('stLibro').textContent = 'Libro disponible solo en las bases cercanas al precio, vencimiento más próximo.'; return; }
+  const lado = i => { const c = precioLotes(libro.C, n, i), v = precioLotes(libro.V, n, i); return c && v ? (c+v).toFixed(1) : null; };
+  const hay = i => Math.min(...['C','V'].map(k => libro[k].reduce((a,x) => a+(x[i+1]||0), 0)));
+  const txt = (verbo, i) => lado(i) ? `${verbo} a <b>${lado(i)}</b>` : `${verbo}: el libro muestra solo ${hay(i)} lotes`;
+  $('stLibro').innerHTML = `${txt('comprás', 2)} · ${txt('vendés', 0)} <span style="color:var(--text3)">(libro de las ${libro.ts.slice(11,16)})</span>`;
+}
+async function cargarLibro(){
+  const k = `${$('stVto').value}_${$('stBase').value}`;
+  try{ libro = await vps(`libro_${k}.json`); }catch(e){ libro = null; }
+  if(k === `${$('stVto').value}_${$('stBase').value}`) drawLibro();
+}
+
 function draw(fit){
   resumenDias();
   const K = +$('stBase').value, exp = Date.parse($('stVto').value+'T20:00:00Z')/1000;
@@ -1293,6 +1345,8 @@ function draw(fit){
 async function load(){
   const antes = charts;
   init();
+  $('stLotes').oninput = drawLibro;
+  cargarLibro();
   const hoy = new Date().toDateString();
   let cambio = false;
   if(!vol || vol.dia !== hoy){ try{ vol = await rpc('cono_vol', {}); vol.dia = hoy; cambio = true; }catch(e){ $('stReco').textContent = 'Sin contexto de volatilidad ('+e.message+')'; } }
