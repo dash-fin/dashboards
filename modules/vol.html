@@ -1270,11 +1270,12 @@ function draw(fit){
 async function load(){
   const antes = charts;
   init();
-  if(!vol){ try{ vol = await rpc('cono_vol', {}); }catch(e){ $('stReco').textContent = 'Sin contexto de volatilidad ('+e.message+')'; } }
-  const exp = $('stVto').value;
+  const hoy = new Date().toDateString();
   let cambio = false;
-  if(!vt || vt.exp !== exp){
-    try{ vt = await rpc('cono_vto', {p_dias: Math.max(1, Math.round((Date.parse(exp+'T20:00:00Z') - Date.now())/864e5))}); vt.exp = exp; cambio = true; }
+  if(!vol || vol.dia !== hoy){ try{ vol = await rpc('cono_vol', {}); vol.dia = hoy; cambio = true; }catch(e){ $('stReco').textContent = 'Sin contexto de volatilidad ('+e.message+')'; } }
+  const exp = $('stVto').value;
+  if(!vt || vt.exp !== exp || vt.dia !== hoy){
+    try{ vt = await rpc('cono_vto', {p_dias: Math.max(1, Math.round((Date.parse(exp+'T20:00:00Z') - Date.now())/864e5))}); vt.exp = exp; vt.dia = hoy; cambio = true; }
     catch(e){ vt = null; }
   }
   if(charts !== antes || cambio || !charts.lines.length){ drawVol(); drawPlazo(); }
