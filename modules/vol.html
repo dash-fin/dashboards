@@ -317,7 +317,7 @@ window.VolLib = { calcularIV, ivBS, ivBinomial, bsPrice, binomialAmerican, calcT
   <div id="stReco" style="border:1px solid var(--border2);border-left-width:4px;border-radius:6px;padding:10px 12px;margin-bottom:10px;font-size:13px;line-height:1.5;color:var(--text2)">Calculando contexto de volatilidad…</div>
   <div id="stPlazo" style="margin-bottom:10px;font-size:12px;color:var(--text2);overflow-x:auto"></div>
   <div id="stGuia" style="margin-bottom:10px;font-size:13px;color:var(--text2);overflow-x:auto"></div>
-  <div style="font-size:11px;color:var(--text3)">Cono (call + put): medio en línea llena, compra y venta en punteado</div>
+  <div style="font-size:11px;color:var(--text3)">Cono (call + put): medio en línea llena, compra y venta en punteado, promedio del período en blanco</div>
   <div id="stChart"></div>
   <div style="font-size:11px;color:var(--text3);margin-top:8px">GGAL</div>
   <div id="stSpot"></div>
@@ -1331,6 +1331,8 @@ function draw(fit){
     last = {time,bid,ask,mid,spot,...g, F:K+(cb+ca)/2-(pb+pa)/2, T:Math.max(exp-ts,3600)/31536000};
   }
   Object.entries(out).forEach(([k,v]) => charts[k].setData(v));
+  if(charts.prom) charts.mid.removePriceLine(charts.prom);
+  charts.prom = out.mid.length ? charts.mid.createPriceLine({price:out.mid.reduce((a,p)=>a+p.value,0)/out.mid.length, color:'#e5e7eb', lineStyle:0, lineWidth:1, title:'prom'}) : null;
   if(fit) charts.all.forEach(c => c.timeScale().fitContent());
   recomendar(last);
   if(last) guia(last);
